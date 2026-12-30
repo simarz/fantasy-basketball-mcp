@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "espn-fantasy-basketball",
   "display_name": "fantasyMCP",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Read-only tools for your ESPN fantasy basketball points league: roster, matchup, games left, free agents and stream suggestions.",
   "long_description": "Lets Claude read your ESPN fantasy basketball points league. It never changes your roster or lineup. Your cookies stay on this computer and are only sent to ESPN.",
   "icon": "icon.png",
@@ -67,7 +67,7 @@
     { "name": "search_free_agents", "description": "Free agents by average, with games left and % rostered" },
     { "name": "get_player", "description": "Any player's recent games, injury news and schedule" },
     { "name": "predict_matchup", "description": "Projected final scores and your win probability" },
-    { "name": "suggest_streams", "description": "Ranked drop/pickup moves for the rest of the week" },
+    { "name": "suggest_streams", "description": "Ranked add/drop moves for the rest of the week, with the day to make each" },
     { "name": "week_outlook", "description": "Week preview: prediction, games gap and moves to make" }
   ],
   "compatibility": {

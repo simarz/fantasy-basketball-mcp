@@ -1,12 +1,15 @@
 """Schedule, lineup and projection math. No ESPN calls, so it's unit tested."""
 from collections import Counter, defaultdict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from datetime import datetime, timedelta
 from math import erf, sqrt
 from statistics import stdev
 
 RECENT_WEIGHT = 0.6  # roles change fast, so recent form outweighs the season average
 REPLACEMENT_RANK = 10  # wire depth you can count on: the top few free agents get claimed fast
 DEFAULT_CV = 0.35  # typical game-to-game spread of NBA fantasy points as a share of avg, for players with few games
+GAME_LENGTH = timedelta(hours=2.5)  # tip-off to final buzzer, roughly
+MIN_GAIN = 0.05  # expected points a move must add; less than this shows as 0.0
 
 # A player in the lineup math: (avg fantasy points per game, scoring-period days with a game left, slots he can fill).
 Line = tuple[float, list[int], Collection[str]]
@@ -92,24 +95,38 @@ def all_play(weekly_scores: dict[str, list[float]]) -> dict[str, tuple[int, int,
     return out
 
 
-def starts(lines: list[Line], slots: Sequence[str]) -> list[int]:
-    """Line index for every game left that starts (one entry per player-game): each day, the best lineup by avg."""
+def open_slots(slots: Sequence[str], taken: Sequence[str]) -> list[str]:
+    """`slots` minus the ones already used."""
+    left = list(slots)
+    for slot in taken:
+        if slot in left:
+            left.remove(slot)
+    return left
+
+
+def live_share(tip: datetime, now: datetime) -> float:
+    """Share of a game still to be played, by the clock: 1 before tip-off, 0 once it should be over."""
+    return min(max(1 - (now - tip) / GAME_LENGTH, 0.0), 1.0)
+
+
+def starts(lines: list[Line], slots: Sequence[str], taken: Mapping[int, Sequence[str]] = {}) -> list[int]:
+    """Line index for every game left that starts (one entry per player-game): each day, the best lineup by avg.
+
+    `taken` is slots per day that are locked by players whose game already tipped off.
+    """
     by_day = defaultdict(list)
     for i, (_, days, _) in enumerate(lines):
         for d in days:
             by_day[d].append(i)
-    return [ids[j] for ids in by_day.values() for j in best_lineup([(lines[i][0], lines[i][2]) for i in ids], slots)]
+    return [
+        ids[j] for d, ids in by_day.items()
+        for j in best_lineup([(lines[i][0], lines[i][2]) for i in ids], open_slots(slots, taken.get(d, ())))
+    ]
 
 
 def effective_games(lines, slots: Sequence[str]) -> int:
     """Games that can score: each day, only as many players as fit the starting slots by position."""
     return len(starts(list(lines), slots))
-
-
-def week_points(lines, slots: Sequence[str]) -> float:
-    """Expected points left: each day, the best lineup by avg that fits the starting slots."""
-    lines = list(lines)
-    return sum(lines[i][0] for i in starts(lines, slots))
 
 
 def game_sd(log: list[float], avg: float) -> float:
@@ -126,30 +143,74 @@ def win_probability(margin: float, variance: float) -> float:
 
 
 def best_swaps(
-    roster: dict[str, Line], drops: list[str], pickups: dict[str, Line], max_adds: int, slots: Sequence[str]
+    roster: Mapping, drops: Collection, pickups: Mapping, max_adds: int, slots: Sequence[str], days: Sequence[int],
+    open_spots: int = 0, locked: Collection = (), taken: Mapping[int, Sequence[str]] = {},
 ) -> list[dict]:
-    """Greedy: make the drop/pickup swap that adds the most expected points, repeat while it still helps.
+    """Greedy: make the move (who to add, when, and who to drop for him) that adds the most expected points, repeat
+    while it still helps. Returned in that order, so the first n moves are the plan for n adds.
+
+    `roster` and `pickups` map a player key to his Line; `days` is every day left. Each roster spot is a timeline of
+    holders: a move on day D ends one holder's stay and starts the pickup's, so a pickup can stream into a spot for
+    two days and then make way for the next one. `open_spots` are empty, so filling them drops nobody (drop is None).
+    `drops` holds every key that may be dropped, pickups included. `locked` players' games today have tipped off, so
+    they can't be dropped until the next day.
 
     Only games on days with an open slot the pickup can fill (or beating that day's weakest starter) add value,
-    so open slots on light nights rank pickups higher on their own.
+    so open slots on light nights rank pickups higher on their own. Each move's `lines` is the roster after it and
+    the moves before it, with every player's days cut to his stay.
     """
-    roster, drops, pickups = dict(roster), list(drops), dict(pickups)
-    moves = []
+    pool = {**roster, **pickups}
+    slots_on = {t: open_slots(slots, taken.get(t, ())) for t in days}
+    # Each spot is [(holder, first day), ...]; a stay ends when the next one starts. Open spots go first to win ties.
+    spots = [[(None, days[0])] for _ in range(open_spots)] + [[(k, days[0])] for k in roster]
+
+    def lineup(t: int, keys) -> tuple[float, int]:
+        """(expected points, starters) on day t if these players are on the roster."""
+        playing = [pool[k] for k in keys if t in pool[k][1]]
+        started = best_lineup([(avg, fits) for avg, _, fits in playing], slots_on[t])
+        return sum(playing[i][0] for i in started), len(started)
+
+    def stays():
+        """(spot, index in it, holder, first day, day after the last) for every stay."""
+        for spot in spots:
+            ends = [start for _, start in spot[1:]] + [days[-1] + 1]
+            for i, ((k, start), end) in enumerate(zip(spot, ends)):
+                yield spot, i, k, start, end
+
+    def rostered(t: int) -> list:
+        return [k for _, _, k, start, end in stays() if k is not None and start <= t < end]
+
+    moves, used = [], set()
     for _ in range(max_adds):
-        base = week_points(roster.values(), slots)
-        best = None
-        for d in drops:
-            kept = {k: v for k, v in roster.items() if k != d}
-            for p, line in pickups.items():
-                gain = week_points([*kept.values(), line], slots) - base
-                if best is None or gain > best[0]:
-                    best = (gain, d, p, {**kept, p: line})
-        if best is None or best[0] <= 0:
+        held = {t: rostered(t) for t in days}
+        base = {t: lineup(t, held[t]) for t in days}
+        best, best_gain = None, MIN_GAIN
+        for spot, i, k, start, end in stays():
+            if k is not None and k not in drops:
+                continue
+            # A pickup stays at least a day.
+            window = [t for t in days if start + (i > 0 or k in locked) <= t < end]
+            rest = {t: [h for h in held[t] if h != k] for t in window}
+            without = {t: lineup(t, rest[t])[0] for t in window}
+            for p, (_, games, _) in pickups.items():
+                if p in used or (i + 1 < len(spot) and p not in drops):  # he'd have to be dropped for the next one
+                    continue
+                gain = 0.0
+                for t in reversed(window):  # latest day first, so ties hold the current player as long as possible
+                    gain += (lineup(t, [*rest[t], p])[0] if t in games else without[t]) - base[t][0]
+                    if gain > best_gain + 1e-9:
+                        best, best_gain = (spot, i, p, t), gain
+        if best is None:
             break
-        gain, d, p, after = best
-        net_games = effective_games(after.values(), slots) - effective_games(roster.values(), slots)
-        moves.append({"drop": d, "pickup": p, "net_games": net_games, "expected_gain": round(gain, 1)})
-        roster = after
-        drops.remove(d)
-        del pickups[p]
-    return moves
+        spot, i, p, day = best
+        spot.insert(i + 1, (p, day))
+        used.add(p)
+        net_games = sum(lineup(t, rostered(t))[1] - base[t][1] for t in days)
+        lines = {
+            k: (pool[k][0], [t for t in pool[k][1] if start <= t < end], pool[k][2])
+            for _, _, k, start, end in stays() if k is not None
+        }
+        moves.append({"day": day, "pickup": p, "net_games": net_games, "expected_gain": round(best_gain, 1), "lines": lines})
+    # Set last: a later move can slip in ahead of an earlier one, which then drops that pickup instead.
+    dropped = {p: spot[i][0] for spot in spots for i, (p, _) in enumerate(spot[1:])}
+    return [{"drop": dropped[m["pickup"]], **m} for m in moves]

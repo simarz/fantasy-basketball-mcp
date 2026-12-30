@@ -85,10 +85,13 @@ def my_team(league: League):
 
 
 @cached()
+def _roster_settings(league: League) -> dict:
+    return league.espn_request.league_get(params={"view": ["mSettings"]})["settings"]["rosterSettings"]
+
+
 def slot_counts(league: League) -> dict[str, int]:
     """Roster slots the league uses, in ESPN's order, e.g. {'PG': 1, ..., 'UT': 3, 'BE': 3, 'IR': 1}."""
-    data = league.espn_request.league_get(params={"view": ["mSettings"]})
-    counts = data["settings"]["rosterSettings"]["lineupSlotCounts"]
+    counts = _roster_settings(league)["lineupSlotCounts"]
     return {POSITION_MAP[int(slot)]: n for slot, n in sorted(counts.items(), key=lambda kv: int(kv[0])) if n}
 
 
@@ -99,6 +102,21 @@ def starter_slots(league: League) -> tuple[str, ...]:
 
 def ir_open(league: League, team) -> int:
     return max(slot_counts(league).get("IR", 0) - sum(p.lineupSlot == "IR" for p in team.roster), 0)
+
+
+def open_spots(league: League, team) -> int:
+    """Empty roster spots, IR aside: adds that don't need a drop."""
+    size = sum(n for pos, n in slot_counts(league).items() if pos != "IR")
+    return max(size - sum(p.lineupSlot != "IR" for p in team.roster), 0)
+
+
+def add_days(league: League, days: list[int]) -> list[int]:
+    """The `days` a player added now can play on. With rosters locked at the day's first tip-off, ESPN still accepts
+    adds and drops after it, but they take effect the next day, even if the player's own game is hours away."""
+    tips = [game["date"] for games in league.pro_schedule.values() for game in games.get(str(days[0]), [])]
+    started = bool(tips) and time.time() * 1000 >= min(tips)
+    locked = _roster_settings(league).get("rosterLocktimeType") == "FIRSTGAME_SCORINGPERIOD"
+    return days[1:] if started and locked else days
 
 
 @cached()
