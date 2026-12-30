@@ -14,8 +14,8 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from league import (
-    adds_left, day_label, days_left, free_agents, game_logs, ir_open, load_league, my_matchup, my_team, nba_games,
-    open_spots, slot_counts, starter_slots,
+    add_days, adds_left, day_label, days_left, free_agents, game_logs, ir_open, load_league, my_matchup, my_team,
+    nba_games, open_spots, slot_counts, starter_slots,
 )
 from logic import (
     all_play, best_swaps, counts, effective_games, form_avg, game_sd, keepers, live_share, long_term,
@@ -403,9 +403,10 @@ def suggest_streams(max_adds: int | None = None, keep: list[str] | None = None) 
     them in `day` order, and if the user skips a move, whoever it would have dropped is the drop for the next move in
     that chain. `drop` is null when an empty roster spot (`open_spots`) takes the pickup.
     Expected gain counts only games not yet tipped off that would start: each day the best lineup by form_avg
-    that fits the league's slots by position, so open slots a pickup can fill matter. `pickup_days` are his games
-    while rostered. `win_probability_after` is my win chance with that move and all moves listed above it (null on
-    a bye).
+    that fits the league's slots by position, so open slots a pickup can fill matter. Make each move before its
+    day's first NBA tip-off: many leagues lock rosters then, and later moves only take effect the next day (already
+    allowed for if today's first game has started). `pickup_days` are his games while rostered.
+    `win_probability_after` is my win chance with that move and all moves listed above it (null on a bye).
     Guardrails: never drops a keeper (`protected`): my top 6 by long-term value (the better of season avg and
     ESPN's projection, which prices in role and usage), anyone above `replacement_level` (the long-term value of
     the 10th-best available free agent), and names in `keep` (exact names; pass players the user wants to hold, e.g. returning from injury).
@@ -427,7 +428,7 @@ def suggest_streams(max_adds: int | None = None, keep: list[str] | None = None) 
     active = {p.playerId: p for p in me.roster if counts(p)}
     droppable = [i for i, p in active.items() if p.name not in protected]
     streamers = [i for i, p in fas.items() if long_term(p) <= replacement and p.name not in (keep or ())]
-    pickups = {i: line for i, line in _lines(fas.values(), days).items() if line[1]}
+    pickups = {i: line for i, line in _lines(fas.values(), add_days(league, days)).items() if line[1]}
     # No weekly limit: about an add a day, or enough to use every spot once.
     budget = min((n for n in (max_adds, left) if n is not None), default=max(len(days), len(droppable) + empty))
     plan = best_swaps(

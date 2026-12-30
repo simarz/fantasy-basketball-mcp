@@ -2,12 +2,12 @@
 import unittest
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import server
 
 TODAY, TOMORROW = 10, 11
-SLOTS = {"PG": 1, "UT": 1, "BE": 2, "IR": 1}
+SLOTS = {"0": 1, "11": 1, "12": 2, "13": 1}  # ESPN slot ids: PG, UT, BE x2, IR
 
 
 def player(id, avg, slot="", tips=None, injury="ACTIVE", fits=("PG", "UT")):
@@ -21,16 +21,21 @@ def player(id, avg, slot="", tips=None, injury="ACTIVE", fits=("PG", "UT")):
 
 
 class TestTools(unittest.TestCase):
-    def run_tool(self, tool, mine, theirs=(), wire=(), adds=None, **kwargs):
+    def run_tool(self, tool, mine, theirs=(), wire=(), adds=None, first_tip=1, lock="FIRSTGAME_SCORINGPERIOD", **kwargs):
+        """`first_tip` is hours from now until the first NBA game of TODAY."""
+        tip = (datetime.now() + timedelta(hours=first_tip)).timestamp() * 1000
+        roster_settings = {"lineupSlotCounts": SLOTS, "rosterLocktimeType": lock}
+        league = Mock(pro_schedule={1: {str(TODAY): [{"date": tip}]}})
+        league.espn_request.league_get.return_value = {"settings": {"rosterSettings": roster_settings}}
         me = SimpleNamespace(team_id=1, team_name="Me", roster=list(mine))
         opp = SimpleNamespace(team_id=2, team_name="Opp", roster=list(theirs))
         box = SimpleNamespace(home_team=me, away_team=opp, home_score=100, away_score=100)
         fakes = dict(
-            load_league=lambda: None, my_team=lambda lg: me, my_matchup=lambda lg, t: (box, opp),
+            load_league=lambda: league, my_team=lambda lg: me, my_matchup=lambda lg, t: (box, opp),
             days_left=lambda lg: [TODAY, TOMORROW], starter_slots=lambda lg: ("PG", "UT"), game_logs=lambda lg, ids: {},
             day_label=lambda lg, d: f"day {d}", adds_left=lambda *a: adds, free_agents=lambda lg: list(wire),
         )
-        with patch.multiple(server, **fakes), patch("league.slot_counts", lambda lg: SLOTS):
+        with patch.multiple(server, **fakes):
             return tool(**kwargs)
 
     def test_live_game_adds_what_is_left_of_it(self):
@@ -57,6 +62,18 @@ class TestTools(unittest.TestCase):
         [move] = out["moves"]
         self.assertEqual((move["day"], move["drop"], move["pickup"]), ("day 10", None, "p9"))
         self.assertEqual(move["pickup_days"], ["day 10", "day 11"])
+
+    def test_adds_after_the_first_tip_count_from_tomorrow(self):
+        # An empty spot and two free agents who play later tonight; only p9 plays tomorrow too.
+        wire = [player(8, 40, tips={TODAY: 1}), player(9, 20, tips={TODAY: 1, TOMORROW: 25})]
+        picks = lambda **kw: [
+            (m["day"], m["pickup"], m["pickup_days"])
+            for m in self.run_tool(server.suggest_streams, [player(1, 40, "PG")], wire=wire, **kw)["moves"]
+        ]
+        tonight = [("day 10", "p8", ["day 10"]), ("day 10", "p9", ["day 10", "day 11"])]
+        self.assertEqual(picks(first_tip=1), tonight)
+        self.assertEqual(picks(first_tip=-1), [("day 11", "p9", ["day 11"])])
+        self.assertEqual(picks(first_tip=-1, lock="INDIVIDUAL_GAME"), tonight)
 
     def test_chained_streams_and_win_probability(self):
         stars = [player(i, 50, "IR" if i > 3 else "BE") for i in range(1, 7)]  # no games, fill the top 6
