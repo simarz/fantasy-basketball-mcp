@@ -34,11 +34,12 @@ Category leagues aren't supported yet.
 | `search_free_agents` | Free agents by avg, with games left, % rostered, recent form, waiver status |
 | `get_player` | Any player's last 10 games, injury news and games left |
 | `predict_matchup` | Projected final scores and your win probability |
-| `suggest_streams` | Ranked drop/pickup moves within your adds left, with win probability after each; never drops players you can't replace off the wire |
+| `suggest_streams` | Ranked add/drop moves within your adds left, with the day to make each and win probability after it; fills empty roster spots first, can stream several players through one spot, and never drops players you can't replace off the wire |
 | `week_outlook` | Week preview: prediction, games gap, stream moves and light-week drop candidates |
 
 Projections start the best lineup each day that fits your league's slots by position, using recent form (60% last
-15 days + 40% season). Win probability uses each starter's game-to-game spread over their last 20 games. Drop suggestions skip keepers:
+15 days + 40% season). Games in progress count for the share the clock says is left (about 2.5 hours from tip-off),
+and slots locked by players who have tipped off can't be reused that night. Win probability uses each starter's game-to-game spread over their last 20 games. Drop suggestions skip keepers:
 your top 6 by long-term value (the better of season avg and ESPN's projection, so a slumping lead scorer stays),
 anyone above replacement level (the 10th-best available free agent), and anyone you ask Claude to keep.
 

@@ -15,11 +15,11 @@ from starlette.responses import Response
 
 from league import (
     adds_left, day_label, days_left, free_agents, game_logs, ir_open, load_league, my_matchup, my_team, nba_games,
-    slot_counts, starter_slots,
+    open_spots, slot_counts, starter_slots,
 )
 from logic import (
-    all_play, best_swaps, counts, effective_games, form_avg, game_sd, keepers, long_term, playing_per_day, replacement_level,
-    roster_strength, starts, win_probability,
+    all_play, best_swaps, counts, effective_games, form_avg, game_sd, keepers, live_share, long_term,
+    playing_per_day, replacement_level, roster_strength, starts, win_probability,
 )
 
 Position = Literal["PG", "SG", "SF", "PF", "C", "G", "F"]
@@ -56,9 +56,25 @@ def _games(p, days: list[int]) -> list[int]:
 
 
 def _games_ahead(p, days: list[int]) -> list[int]:
-    """Games left that haven't tipped off (today's live or finished games are already in the score)."""
+    """Games left that haven't tipped off (_live covers the ones in progress)."""
     now = datetime.now()  # naive local time, same as espn_api's schedule dates
     return [d for d in _games(p, days) if p.schedule[str(d)]["date"] > now]
+
+
+def _tipped(p, days: list[int]) -> list[int]:
+    """Days left whose game has already tipped off: today's, live or finished."""
+    ahead = _games_ahead(p, days)
+    return [d for d in _games(p, days) if d not in ahead]
+
+
+def _taken(roster, days: list[int], slots) -> dict[int, list[str]]:
+    """Starting slots per day that are locked because the player in them has tipped off."""
+    taken = {}
+    for p in roster:
+        if p.lineupSlot in slots:
+            for d in _tipped(p, days):
+                taken.setdefault(d, []).append(p.lineupSlot)
+    return taken
 
 
 def _scoreboard(league, me):
@@ -71,13 +87,36 @@ def _scoreboard(league, me):
     return opp, (box.home_score if home else box.away_score), (box.away_score if home else box.home_score)
 
 
-def _project(players, days: list[int], slots, logs: dict) -> tuple[float, float]:
-    """(expected points left, variance): the best lineup by form_avg starts each day; spread from each game log."""
-    players = [p for p in players if counts(p)]
-    lines = [(form_avg(p), _games_ahead(p, days), p.eligibleSlots) for p in players]
-    started = starts(lines, slots)
-    mean = sum(lines[i][0] for i in started)
-    var = sum(game_sd(logs.get(players[i].playerId, []), players[i].avg_points) ** 2 for i in started)
+def _lines(players, days: list[int]) -> dict:
+    """Player id -> (form_avg, days with a game that hasn't tipped off, slots he can fill). Skips OUT and IR players."""
+    return {p.playerId: (form_avg(p), _games_ahead(p, days), p.eligibleSlots) for p in players if counts(p)}
+
+
+def _live(roster, days: list[int], slots, logs: dict) -> tuple[float, float]:
+    """(expected points, variance) still to come from starters whose game is in progress; the score has the rest."""
+    now = datetime.now()
+    mean = var = 0.0
+    for p in roster:
+        if counts(p) and p.lineupSlot in slots:
+            for d in _tipped(p, days):
+                share = live_share(p.schedule[str(d)]["date"], now)
+                mean += share * form_avg(p)
+                var += share * game_sd(logs.get(p.playerId, []), p.avg_points) ** 2
+    return mean, var
+
+
+def _project(roster, days: list[int], slots, logs: dict, lines: dict | None = None, pickups=()) -> tuple[float, float]:
+    """(expected points left, variance): live games, then the best lineup by form_avg each day; spread from each game log.
+
+    `roster` is the team as it stands. To project it after some moves, pass the `lines` they leave and the `pickups`.
+    """
+    lines = _lines(roster, days) if lines is None else lines
+    avgs = {p.playerId: p.avg_points for p in [*roster, *pickups]}
+    ids = list(lines)
+    started = starts(list(lines.values()), slots, _taken(roster, days, slots))
+    mean, var = _live(roster, days, slots, logs)
+    mean += sum(lines[ids[i]][0] for i in started)
+    var += sum(game_sd(logs.get(ids[i], []), avgs[ids[i]]) ** 2 for i in started)
     return mean, var
 
 
@@ -330,8 +369,9 @@ def get_player(name: str) -> dict:
 def predict_matchup() -> dict:
     """Projected final scores and my win probability for this matchup.
 
-    Projection: current score + form_avg for every game left that hasn't tipped off, starting the best lineup
-    each day that fits the league's slots by position. Win probability uses each starter's game-to-game spread
+    Projection: current score + form_avg for every game left, starting the best lineup each day that fits the
+    league's slots by position. A game in progress adds the share of form_avg the clock says is still to come, for
+    players in a starting slot. Win probability uses each starter's game-to-game spread
     (last 20 games played). Assumes both teams set their best lineup daily; OUT and IR players don't play, DTD do.
     """
     league = load_league()
@@ -357,14 +397,19 @@ def predict_matchup() -> dict:
 
 @mcp.tool()
 def suggest_streams(max_adds: int | None = None, keep: list[str] | None = None) -> dict:
-    """Ranked drop/pickup moves for the rest of this matchup week, best first, applied in order.
+    """Ranked add/drop moves for the rest of this matchup week, best first. Each has the `day` to make it.
 
+    Moves can chain: a pickup may play two games, then be dropped later in the week for the next one. So present
+    them in `day` order, and if the user skips a move, whoever it would have dropped is the drop for the next move in
+    that chain. `drop` is null when an empty roster spot (`open_spots`) takes the pickup.
     Expected gain counts only games not yet tipped off that would start: each day the best lineup by form_avg
-    that fits the league's slots by position, so open slots a pickup can fill matter. `win_probability_after`
-    is my win chance after that move and all moves before it (null on a bye).
+    that fits the league's slots by position, so open slots a pickup can fill matter. `pickup_days` are his games
+    while rostered. `win_probability_after` is my win chance with that move and all moves listed above it (null on
+    a bye).
     Guardrails: never drops a keeper (`protected`): my top 6 by long-term value (the better of season avg and
     ESPN's projection, which prices in role and usage), anyone above `replacement_level` (the long-term value of
     the 10th-best available free agent), and names in `keep` (exact names; pass players the user wants to hold, e.g. returning from injury).
+    A pickup above replacement_level or in `keep` isn't dropped later in the week either.
     OUT players are IR candidates, not drops, but only `ir_open` of them fit on IR; with IR full, moving one there
     means activating whoever holds the slot. Waiver players are skipped (they won't clear in time).
     Uses at most max_adds or the adds left this week.
@@ -375,38 +420,46 @@ def suggest_streams(max_adds: int | None = None, keep: list[str] | None = None) 
     slots = starter_slots(league)
     labels = {d: day_label(league, d) for d in days}
     left = adds_left(league, me, days[-1])
-    fas = {p.name: p for p in free_agents(league) if counts(p) and not p.on_waivers}
+    empty = open_spots(league, me)
+    fas = {p.playerId: p for p in free_agents(league) if counts(p) and not p.on_waivers}
     replacement = replacement_level(fas.values())
     protected = keepers(me.roster, replacement, keep or ())
-    active = [p for p in me.roster if counts(p)]
-    roster = {p.name: (form_avg(p), _games_ahead(p, days), p.eligibleSlots) for p in active}
-    drops = [p.name for p in active if p.name not in protected]
-    by_name = {p.name: p for p in active}
-    pickups = {n: (form_avg(p), g, p.eligibleSlots) for n, p in fas.items() for g in [_games_ahead(p, days)] if g}
-    budget = min((n for n in (max_adds, left) if n is not None), default=len(drops))  # left None = no weekly limit
-    moves = best_swaps(roster, drops, pickups, budget, slots)
+    active = {p.playerId: p for p in me.roster if counts(p)}
+    droppable = [i for i, p in active.items() if p.name not in protected]
+    streamers = [i for i, p in fas.items() if long_term(p) <= replacement and p.name not in (keep or ())]
+    pickups = {i: line for i, line in _lines(fas.values(), days).items() if line[1]}
+    # No weekly limit: about an add a day, or enough to use every spot once.
+    budget = min((n for n in (max_adds, left) if n is not None), default=max(len(days), len(droppable) + empty))
+    plan = best_swaps(
+        _lines(me.roster, days), {*droppable, *streamers}, pickups, budget, slots, days, open_spots=empty,
+        locked={i for i, p in active.items() if _tipped(p, days)}, taken=_taken(me.roster, days, slots),
+    )
 
-    win_after = lambda team: None
-    if moves and my_matchup(league, me):
+    added = [fas[m["pickup"]] for m in plan]
+    win_after = lambda lines: None
+    if plan and my_matchup(league, me):
         opp, my_score, opp_score = _scoreboard(league, me)
-        logs = _logs(league, me.roster, opp.roster, [fas[m["pickup"]] for m in moves])
+        logs = _logs(league, me.roster, opp.roster, added)
         opp_left, opp_var = _project(opp.roster, days, slots, logs)
 
-        def win_after(team):
-            mine, var = _project(team, days, slots, logs)
+        def win_after(lines):
+            mine, var = _project(me.roster, days, slots, logs, lines, added)
             return round(win_probability(my_score + mine - opp_score - opp_left, var + opp_var), 2)
 
-    team = list(me.roster)
-    for m in moves:
-        p = fas[m["pickup"]]
-        g = pickups[m["pickup"]][1]
-        team = [q for q in team if q.name != m["drop"]] + [p]
-        d = by_name[m["drop"]]
-        m |= {"drop_season_avg": round(d.avg_points, 1), "drop_long_term": long_term(d),
-              "pickup_form_avg": form_avg(p), "pickup_long_term": long_term(p), "pickup_days": [labels[d] for d in g],
-              "pickup_b2b_second_nights": [labels[d] for d in _b2b(p, g)], "win_probability_after": win_after(team)}
+    moves = []
+    for m in plan:
+        p, d = fas[m["pickup"]], active.get(m["drop"]) or fas.get(m["drop"])
+        g = plan[-1]["lines"][p.playerId][1]  # his games in the full plan, up to the day he's dropped
+        moves.append({
+            "day": labels[m["day"]], "drop": d.name if d else None, "pickup": p.name,
+            "net_games": m["net_games"], "expected_gain": m["expected_gain"],
+            "drop_season_avg": round(d.avg_points, 1) if d else None, "drop_long_term": long_term(d) if d else None,
+            "pickup_form_avg": form_avg(p), "pickup_long_term": long_term(p), "pickup_days": [labels[x] for x in g],
+            "pickup_b2b_second_nights": [labels[x] for x in _b2b(p, g)], "win_probability_after": win_after(m["lines"]),
+        })
     return {
         "adds_left": left,
+        "open_spots": empty,
         "moves": moves,
         "ir_candidates": [p.name for p in me.roster if p.injuryStatus == "OUT" and p.lineupSlot != "IR"],
         "ir_open": ir_open(league, me),

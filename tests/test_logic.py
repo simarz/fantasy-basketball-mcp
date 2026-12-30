@@ -1,9 +1,10 @@
 import unittest
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from logic import (
-    all_play, best_lineup, best_swaps, counts, effective_games, form_avg, game_sd, keepers, long_term, playing_per_day,
-    replacement_level, roster_strength, week_points, win_probability,
+    all_play, best_lineup, best_swaps, counts, effective_games, form_avg, game_sd, keepers, live_share, long_term,
+    playing_per_day, replacement_level, roster_strength, starts, win_probability,
 )
 
 UT = ("UT",) * 10  # ten slots anyone can fill
@@ -11,6 +12,10 @@ UT = ("UT",) * 10  # ten slots anyone can fill
 
 def line(avg, days, slots=("UT",)):
     return (avg, days, set(slots))
+
+
+def summary(moves):
+    return [(m["drop"], m["pickup"], m["day"], m["expected_gain"]) for m in moves]
 
 
 class TestLogic(unittest.TestCase):
@@ -39,22 +44,69 @@ class TestLogic(unittest.TestCase):
         self.assertEqual(form_avg(p(40.0)), 36.0)  # 0.6*40 + 0.4*30
         self.assertEqual(form_avg(p(0)), 30.0)  # no recent games: season only
 
-    def test_week_points_starts_best_each_day(self):
+    def test_starts_best_each_day(self):
         # Day 1: 11 players, the 5-pt one sits. Day 2: one player.
         lines = [line(20.0, [1])] * 10 + [line(5.0, [1]), line(8.0, [2])]
-        self.assertEqual(week_points(lines, UT), 200 + 8)
+        self.assertEqual(sorted(starts(lines, UT)), [*range(10), 11])
+
+    def test_taken_slots_cant_be_started_in(self):
+        # Two slots tonight, one locked by a player already on the court: only the better of the two others starts.
+        lines = [line(10.0, [1, 2]), line(20.0, [1, 2])]
+        self.assertEqual(starts(lines, UT[:2], {1: ["UT"]}), [1, 0, 1])
+
+    def test_live_share(self):
+        tip = datetime(2027, 1, 5, 19)
+        at = lambda **kw: live_share(tip, tip + timedelta(**kw))
+        self.assertEqual(at(hours=-1), 1)
+        self.assertAlmostEqual(at(minutes=75), 0.5)
+        self.assertEqual(at(hours=4), 0)
 
     def test_swap_only_gains_on_open_slots(self):
         # Day 1 is full (10 x 20-pt starters); day 2 has open slots.
         roster = {f"s{i}": line(20.0, [1]) for i in range(10)} | {"weak": line(10.0, [1])}
         pickups = {"full_day": line(15.0, [1]), "open_day": line(12.0, [2])}
-        moves = best_swaps(roster, ["weak"], pickups, max_adds=3, slots=UT)
+        moves = best_swaps(roster, ["weak"], pickups, max_adds=3, slots=UT, days=[1, 2])
         # weak never started (day 1 full), so dropping him costs 0; open_day adds 12 on day 2.
-        self.assertEqual(moves, [{"drop": "weak", "pickup": "open_day", "net_games": 1, "expected_gain": 12.0}])
+        self.assertEqual(summary(moves), [("weak", "open_day", 2, 12.0)])
+        self.assertEqual(moves[0]["net_games"], 1)
 
     def test_no_swap_when_nothing_helps(self):
         roster = {"a": line(30.0, [1, 2])}
-        self.assertEqual(best_swaps(roster, ["a"], {"b": line(10.0, [1])}, max_adds=2, slots=UT), [])
+        self.assertEqual(best_swaps(roster, ["a"], {"b": line(10.0, [1])}, max_adds=2, slots=UT, days=[1, 2]), [])
+
+    def test_drop_plays_before_he_goes(self):
+        # The swap waits until day 2, so weak's day-1 game still counts.
+        moves = best_swaps({"weak": line(10.0, [1])}, ["weak"], {"b": line(8.0, [1, 2])}, 1, UT, [1, 2])
+        self.assertEqual(summary(moves), [("weak", "b", 2, 8.0)])
+        self.assertEqual({k: v[1] for k, v in moves[0]["lines"].items()}, {"weak": [1], "b": [2]})
+
+    def test_chains_streams_through_one_spot(self):
+        pickups = {"early": line(10.0, [1, 2]), "late": line(10.0, [3, 4, 5])}
+        args = dict(max_adds=5, slots=UT, days=[1, 2, 3, 4, 5])
+        moves = best_swaps({"weak": line(5.0, [])}, ["weak", "early"], pickups, **args)
+        # late is worth more, so it ranks first; early then slips in ahead of it and becomes its drop.
+        self.assertEqual(summary(moves), [("early", "late", 3, 30.0), ("weak", "early", 1, 20.0)])
+        # early can't be dropped again, so he can't be a two-day rental.
+        moves = best_swaps({"weak": line(5.0, [])}, ["weak"], pickups, **args)
+        self.assertEqual(summary(moves), [("weak", "late", 3, 30.0)])
+
+    def test_chain_after_an_earlier_pickup(self):
+        pickups = {"first": line(20.0, [1, 2]), "next": line(10.0, [3])}
+        moves = best_swaps({"weak": line(5.0, [])}, ["weak", "first"], pickups, 2, UT, [1, 2, 3])
+        self.assertEqual(summary(moves), [("weak", "first", 1, 40.0), ("first", "next", 3, 10.0)])
+
+    def test_open_spot_needs_no_drop(self):
+        # weak has no games left either, but the empty spot costs nobody.
+        roster, pickups = {"weak": line(5.0, [])}, {"a": line(10.0, [1])}
+        moves = best_swaps(roster, ["weak"], pickups, 1, UT, [1], open_spots=1)
+        self.assertEqual(summary(moves), [(None, "a", 1, 10.0)])
+        self.assertEqual(set(moves[0]["lines"]), {"weak", "a"})
+        self.assertEqual(summary(best_swaps(roster, [], pickups, 1, UT, [1], open_spots=1)), [(None, "a", 1, 10.0)])
+
+    def test_locked_player_cant_be_dropped_today(self):
+        pickups = {"a": line(10.0, [1, 2])}
+        moves = best_swaps({"weak": line(5.0, [])}, ["weak"], pickups, 1, UT, [1, 2], locked={"weak"})
+        self.assertEqual(summary(moves), [("weak", "a", 2, 10.0)])
 
     def test_lineup_moves_flexible_player_to_fit_another(self):
         # A (C or UT) grabs C first; B (C only) still starts because A shifts to UT.
@@ -70,7 +122,7 @@ class TestLogic(unittest.TestCase):
         slots = ["PG", "C"]
         roster = {"big": line(30.0, [1, 2], ["C"]), "weak": line(5.0, [1], ["PG"])}
         pickups = {"center": line(25.0, [2], ["C"]), "guard": line(10.0, [2], ["PG"])}
-        moves = best_swaps(roster, ["weak"], pickups, max_adds=1, slots=slots)
+        moves = best_swaps(roster, ["weak"], pickups, max_adds=1, slots=slots, days=[1, 2])
         self.assertEqual([m["pickup"] for m in moves], ["guard"])
 
     def test_long_term_uses_projection_through_a_slump(self):

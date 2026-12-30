@@ -101,6 +101,12 @@ def ir_open(league: League, team) -> int:
     return max(slot_counts(league).get("IR", 0) - sum(p.lineupSlot == "IR" for p in team.roster), 0)
 
 
+def open_spots(league: League, team) -> int:
+    """Empty roster spots, IR aside: adds that don't need a drop."""
+    size = sum(n for pos, n in slot_counts(league).items() if pos != "IR")
+    return max(size - sum(p.lineupSlot != "IR" for p in team.roster), 0)
+
+
 @cached()
 def game_logs(league: League, ids: tuple[int, ...]) -> dict[int, list[float]]:
     """Fantasy points in each game played this season per player id, oldest first. One ESPN call for all of them.
